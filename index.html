@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Morning Brief"><meta name="application-name" content="Morning Brief">
+<meta name="theme-color" content="#F2F4F6"><meta name="referrer" content="no-referrer">
+<link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="icon-180.png"><link rel="icon" type="image/png" href="icon-192.png">
+<title>Morning Brief</title>
+<!--
+  Morning Brief loader. This public page holds nothing personal: the app and its data live, encrypted,
+  in a private GitHub repository. On first use it asks for a GitHub token, the repository and the
+  passphrase, downloads the app, decrypts it on this device and keeps it (and the key) here.
+-->
+<style>
+  :root{color-scheme:light}
+  html,body{margin:0;background:#F2F4F6;color:#16202A;font:16px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+  main{max-width:420px;margin:0 auto;padding:calc(48px + env(safe-area-inset-top)) 20px 40px}
+  .orb{display:block;width:64px;height:64px;border-radius:14px;margin:0 auto 14px}
+  h1{text-align:center;font:650 26px Georgia,"Times New Roman",serif;margin:0 0 4px}
+  .sub{text-align:center;color:#5B6773;font-size:13px;margin:0 0 26px}
+  label{display:flex;flex-direction:column;gap:5px;font-size:13px;color:#5B6773;margin-bottom:12px}
+  input{font:16px inherit;color:#16202A;background:#fff;border:1px solid #DCE1E6;border-radius:8px;padding:11px 12px}
+  button{width:100%;font:600 16px inherit;color:#fff;background:#1C6B73;border:0;border-radius:8px;padding:12px;margin-top:4px}
+  button:disabled{opacity:.6}
+  .msg{min-height:1.4em;font-size:14px;margin:12px 0 0;color:#C0392B;white-space:pre-line}
+  .note{font-size:12.5px;color:#5B6773;margin-top:22px;line-height:1.5}
+  #boot{text-align:center;color:#5B6773;margin-top:30vh;font-size:14px}
+</style>
+</head><body>
+<div id="boot">Morning Brief</div>
+<main id="setup" hidden>
+  <img class="orb" src="icon-192.png" alt="">
+  <h1>Morning Brief</h1>
+  <p class="sub">Unlock on this device</p>
+  <form id="f" autocomplete="off">
+    <label>GitHub token<input id="tok" type="password" placeholder="github_pat_…" autocapitalize="off" autocorrect="off" spellcheck="false" required></label>
+    <label>Private repository (owner/name)<input id="repo" type="text" placeholder="yourname/brief-sync" autocapitalize="off" autocorrect="off" spellcheck="false" required></label>
+    <label>Passphrase<input id="pass" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required></label>
+    <button id="go" type="submit">Unlock</button>
+  </form>
+  <p class="msg" id="msg"></p>
+  <p class="note">Use the GitHub token, repository and passphrase you were given. They stay on this device. After unlocking, open Chrome's ⋮ menu and choose “Add to Home screen” (or “Install app”).</p>
+</main>
+<script>
+(function(){
+  "use strict";
+  const GH = "https://api.github.com";
+  const LS = { get(k){ try{ return localStorage.getItem(k); }catch(e){ return null; } }, set(k,v){ try{ v == null ? localStorage.removeItem(k) : localStorage.setItem(k,v); }catch(e){} } };
+  const TE = new TextEncoder(), TD = new TextDecoder();
+  const b64u8 = s => Uint8Array.from(atob(String(s)), c=>c.charCodeAt(0));
+  const $ = id => document.getElementById(id);
+
+  // ----- storage on this device: the key (non-extractable) and the decrypted app -----
+  function idb(name, store){ return new Promise((res, rej)=>{ const r = indexedDB.open(name, 1); r.onupgradeneeded = ()=>r.result.createObjectStore(store); r.onsuccess = ()=>res(r.result); r.onerror = ()=>rej(r.error); }); }
+  async function idbGet(name, store, k){ const d = await idb(name, store); return new Promise((res, rej)=>{ const q = d.transaction(store).objectStore(store).get(k); q.onsuccess = ()=>res(q.result || null); q.onerror = ()=>rej(q.error); }); }
+  async function idbPut(name, store, k, v){ const d = await idb(name, store); return new Promise((res, rej)=>{ const tx = d.transaction(store, "readwrite"); tx.objectStore(store).put(v, k); tx.oncomplete = res; tx.onerror = ()=>rej(tx.error); }); }
+  const keyGet = () => idbGet("brief-keys", "k", "sync").catch(()=>null);
+  const keyPut = k => idbPut("brief-keys", "k", "sync", k);
+  const appGet = () => idbGet("brief-loader", "app", "phone").catch(()=>null);
+  const appPut = v => idbPut("brief-loader", "app", "phone", v);
+
+  // ----- decryption (same format as the app's sync) -----
+  async function deriveKey(pass, salt, iter){
+    const base = await crypto.subtle.importKey("raw", TE.encode(String(pass).normalize("NFC")), "PBKDF2", false, ["deriveKey"]);
+    return crypto.subtle.deriveKey({ name:"PBKDF2", salt, iterations: iter, hash:"SHA-256" }, base, { name:"AES-GCM", length: 256 }, false, ["encrypt","decrypt"]);
+  }
+  async function unseal(key, u8, path){
+    if(u8[0] !== 1) throw new Error("Unknown file format.");
+    let pt = new Uint8Array(await crypto.subtle.decrypt({ name:"AES-GCM", iv: u8.subarray(2, 14), additionalData: TE.encode(path) }, key, u8.subarray(14)));
+    if(u8[1]) pt = new Uint8Array(await new Response(new Blob([pt]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());
+    return TD.decode(pt);
+  }
+
+  // ----- GitHub -----
+  function gh(token, path, raw){
+    return fetch(GH + path, { cache:"no-store", headers:{ "Authorization":"Bearer " + token, "Accept": raw ? "application/vnd.github.raw+json" : "application/vnd.github+json", "X-GitHub-Api-Version":"2022-11-28" } })
+      .then(async r=>{
+        if(!r.ok){ const e = new Error("GitHub " + r.status); e.status = r.status; throw e; }
+        if(!raw) return r.json();
+        const u8 = new Uint8Array(await r.arrayBuffer());
+        if(/json/.test(r.headers.get("content-type") || "")){ try{ const j = JSON.parse(TD.decode(u8)); if(j && j.encoding === "base64") return b64u8(String(j.content).replace(/\s+/g, "")); }catch(e){} }
+        return u8;
+      });
+  }
+  async function files(token, repo){
+    const info = await gh(token, "/repos/" + repo);
+    if(!info.private) throw new Error("That repository is public. Morning Brief only uses a private repository.");
+    const ref = await gh(token, "/repos/" + repo + "/git/ref/heads/" + encodeURIComponent(info.default_branch || "main"));
+    const c = await gh(token, "/repos/" + repo + "/git/commits/" + ref.object.sha);
+    const t = await gh(token, "/repos/" + repo + "/git/trees/" + c.tree.sha + "?recursive=1");
+    const out = {}; (t.tree || []).forEach(x=>{ if(x.type === "blob") out[x.path] = x.sha; }); return out;
+  }
+  const appPathOf = fs => Object.keys(fs).find(p=>/^app\/phone-[0-9a-f]+\.bin$/.test(p));
+  async function download(token, repo, key, fs){
+    const path = appPathOf(fs);
+    if(!path) throw new Error("The app isn't in the repository yet. Ask whoever set it up to upload it, then try again.");
+    const html = await unseal(key, await gh(token, "/repos/" + repo + "/git/blobs/" + fs[path], true), path);
+    const v = { path, html }; await appPut(v); return v;
+  }
+
+  function render(html){ document.open(); document.write(html); document.close(); }
+  function withTimeout(p, ms){ return Promise.race([p, new Promise((_, rej)=>setTimeout(()=>rej(new Error("timeout")), ms))]); }
+
+  async function start(){
+    if("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js").catch(()=>{});
+    const token = LS.get("sync-token"), repo = LS.get("sync-repo"), key = await keyGet(), cached = await appGet();
+    if(token && repo && key && cached){
+      // a newer app version is fetched first when online (briefly); otherwise the stored one opens
+      try{
+        if(navigator.onLine !== false){
+          const fs = await withTimeout(files(token, repo), 4000);
+          const p = appPathOf(fs);
+          if(p && p !== cached.path){ const v = await withTimeout(download(token, repo, key, fs), 15000); return render(v.html); }
+        }
+      }catch(e){}
+      return render(cached.html);
+    }
+    $("boot").hidden = true; $("setup").hidden = false;
+    if(repo) $("repo").value = repo;
+  }
+
+  $("f").addEventListener("submit", async ev=>{
+    ev.preventDefault();
+    const token = $("tok").value.trim(), repo = $("repo").value.trim().replace(/^https?:\/\/github\.com\//, "").replace(/\.git$/, "").replace(/\/+$/, ""), pass = $("pass").value;
+    const msg = $("msg"), go = $("go"); go.disabled = true; msg.style.color = "#5B6773"; msg.textContent = "Checking…";
+    try{
+      const fs = await files(token, repo);
+      if(!fs["sync/key.json"]) throw new Error("This repository hasn't been set up yet. Ask whoever set it up to upload the app first.");
+      const k = JSON.parse(TD.decode(await gh(token, "/repos/" + repo + "/git/blobs/" + fs["sync/key.json"], true)));
+      msg.textContent = "Unlocking… (a few seconds)";
+      const key = await deriveKey(pass, b64u8(k.salt), k.iter);
+      let good = false; try{ good = await unseal(key, b64u8(k.check), "sync/key.json") === "BRIEF"; }catch(e){}
+      if(!good){
+        const tips = [];
+        if(pass !== pass.trim()) tips.push("it starts or ends with a space");
+        if(/[‘’“”–—…]/.test(pass)) tips.push("it has a curly quote or long dash (the keyboard may have changed ' \" or -)");
+        if(/^[A-Z][^A-Z]*$/.test(pass)) tips.push("only the first letter is a capital (the keyboard may have added it)");
+        throw new Error("Wrong passphrase. It must match the one the repository was set up with exactly, capitals included." + (tips.length ? "\nCheck: " + tips.join("; ") + "." : ""));
+      }
+      msg.textContent = "Downloading Morning Brief…";
+      const v = await download(token, repo, key, fs);
+      await keyPut(key); LS.set("sync-token", token); LS.set("sync-repo", repo);
+      render(v.html);
+    }catch(e){
+      msg.style.color = "#C0392B";
+      msg.textContent = e.status === 401 ? "GitHub didn't accept that token." : (e.status === 403 || e.status === 404) ? "The token can't see that repository. Check the name, and that the token has access to it." : (e.message || String(e));
+      go.disabled = false;
+    }
+  });
+  start();
+})();
+</script>
+</body></html>
